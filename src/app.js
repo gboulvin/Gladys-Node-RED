@@ -119,9 +119,13 @@ export class NodeRedIntegration {
       await this.reconcile(newConfig);
     });
 
+    // Nobody awaits this listener: an error escaping it would stop the
+    // container (reportStatus never throws). When Gladys refuses the read, the
+    // SDK still holds the configuration it read just before emitting
+    // 'connected'.
     gladys.on('connected', async () => {
       try {
-        await this.reconcile(await gladys.getConfig());
+        await this.reconcile(await gladys.getConfig().catch(() => gladys.config));
       } catch (err) {
         logger.error('Post-connection initialization failed', err);
         await this.reportStatus(false, MESSAGES.startFailed);
@@ -289,13 +293,22 @@ export class NodeRedIntegration {
     }
   }
 
+  /**
+   * Never throws: it runs from the 'connected' listener and the monitor timer,
+   * which nobody awaits, and a refused status must not stop the integration.
+   * A failed report is not remembered, so the next one sends it again.
+   */
   async reportStatus(connected, message) {
     const key = JSON.stringify([connected, message ?? null]);
     if (key === this.connectionStatusKey) {
       return;
     }
-    await this.gladys.setConnectionStatus(connected, message);
-    this.connectionStatusKey = key;
+    try {
+      await this.gladys.setConnectionStatus(connected, message);
+      this.connectionStatusKey = key;
+    } catch (err) {
+      logger.warn(`Unable to report the connection status: ${err.message}`);
+    }
   }
 
   async publishDevices({ force = false } = {}) {
