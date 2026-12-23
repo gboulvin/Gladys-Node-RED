@@ -291,3 +291,51 @@ test('events posted by Node-RED fire the node_red_event trigger', async (t) => {
   assert.equal((await fetch(url)).status, 405);
   assert.match(app.eventUrl, /^http:\/\/gladys-test-integration:8080\/event$/);
 });
+
+test('a Gladys error right after the connection does not stop the integration', async (t) => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'gladys-node-red-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const fakeNodeRed = createFakeNodeRed({ password: PASSWORD });
+  const gladys = createFakeGladys({
+    config: { username: 'admin', password: PASSWORD },
+    containers: [container({ hostPort: 41880 })],
+  });
+  const app = new NodeRedIntegration(gladys, {
+    dataDir,
+    fetch: fakeNodeRed.fetch,
+    monitorIntervalMs: 0,
+  });
+  app.register();
+
+  // The SDK reads the configuration once itself; the listener's own read and
+  // every connection status are refused.
+  const read = gladys.getConfig.bind(gladys);
+  let reads = 0;
+  gladys.getConfig = async () => {
+    reads += 1;
+    if (reads > 1) throw new Error('GET /config failed (503)');
+    return read();
+  };
+  const status = t.mock.method(gladys, 'setConnectionStatus', async () => {
+    throw new Error('POST /status failed (429)');
+  });
+
+  await gladys.connect();
+  t.after(() => gladys.disconnect());
+  assert.equal(reads, 2);
+  assert.ok(status.mock.callCount() >= 1);
+  // The configuration the SDK already held was applied.
+  assert.deepEqual(containerCalls(gladys), ['POST /container/node-red/start']);
+});
+
+test('a refused connection status is logged and sent again next time', async (t) => {
+  const { app, gladys } = await setup(t, { config: { username: 'admin' } });
+  let refuse = true;
+  const status = t.mock.method(gladys, 'setConnectionStatus', async () => {
+    if (refuse) throw new Error('POST /status failed (503)');
+  });
+  await app.reportStatus(false, MESSAGES.unreachable);
+  refuse = false;
+  await app.reportStatus(false, MESSAGES.unreachable);
+  assert.equal(status.mock.callCount(), 2);
+});
